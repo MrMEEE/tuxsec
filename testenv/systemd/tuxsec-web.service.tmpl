@@ -1,0 +1,18 @@
+[Unit]
+Description=TuxSec Web UI (test env)
+After=network.target mariadb.service tuxsec-api.service
+
+[Service]
+Type=simple
+User=${SSH_USER}
+WorkingDirectory=${DEPLOY_PATH}/web_ui
+Environment=PYTHONUNBUFFERED=1
+ExecStart=${DEPLOY_PATH}/.venv/bin/python manage.py runserver 0.0.0.0:${WEB_PORT}
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tuxsec-web
+
+[Install]
+WantedBy=multi-user.target

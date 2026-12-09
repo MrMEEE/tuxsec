@@ -1,0 +1,17 @@
+[Unit]
+Description=TuxSec Root Daemon (test env)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=${DEPLOY_PATH}
+ExecStart=${DEPLOY_PATH}/.venv/bin/tuxsec-rootd
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tuxsec-rootd
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=TuxSec API Server (test env)
+After=network.target mariadb.service valkey.service
+
+[Service]
+Type=simple
+User=${SSH_USER}
+WorkingDirectory=${DEPLOY_PATH}/api_server
+Environment=PYTHONUNBUFFERED=1
+ExecStart=${DEPLOY_PATH}/.venv/bin/python main.py
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tuxsec-api
+
+[Install]
+WantedBy=multi-user.target
