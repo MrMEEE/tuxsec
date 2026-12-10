@@ -8,8 +8,10 @@ fast rsync-based workflow for pushing local code changes to the VMs.
 
 Usage:
     testenv.py up                         create/start + provision all VMs
-    testenv.py down [--purge]             destroy the VMs (optionally wipe
-                                           the network/base image/SSH key too)
+    testenv.py down [--purge]             power off the VMs (keeps domains,
+                                           disks, network, base image); with
+                                           --purge, fully wipe the VMs/disks/
+                                           network and reset known_hosts
     testenv.py status                     VM state, SSH reachability, services
     testenv.py sync [NAME ...] [--provision] [--watch]
                                            push local code changes (+ restart
@@ -130,7 +132,12 @@ if [ ! -d "${DEPLOY_PATH}/.venv" ]; then
     sudo -u "${APP_USER}" python3 -m venv "${DEPLOY_PATH}/.venv"
 fi
 sudo -u "${APP_USER}" "${DEPLOY_PATH}/.venv/bin/pip" install --upgrade pip -q
+# The root requirements.txt doesn't cover everything each component needs
+# (e.g. mysqlclient, needed by web_ui's MariaDB backend, only lives in
+# web_ui/requirements.txt) - install all three so nothing is missing.
 sudo -u "${APP_USER}" "${DEPLOY_PATH}/.venv/bin/pip" install -q -r "${DEPLOY_PATH}/requirements.txt"
+sudo -u "${APP_USER}" "${DEPLOY_PATH}/.venv/bin/pip" install -q -r "${DEPLOY_PATH}/api_server/requirements.txt"
+sudo -u "${APP_USER}" "${DEPLOY_PATH}/.venv/bin/pip" install -q -r "${DEPLOY_PATH}/web_ui/requirements.txt"
 
 echo "==> Writing api_server .env (SQLite DB, Valkey/Redis for the queue)"
 if [ ! -f "${DEPLOY_PATH}/.env" ]; then
@@ -261,15 +268,21 @@ def require_cmd(cmd: str, hint: str) -> None:
         die(f"Missing required tool: {cmd}. {hint}")
 
 
-def run(cmd: list[str], check: bool = True, capture: bool = False, input_text: str | None = None):
-    return subprocess.run(
-        cmd,
-        check=check,
-        text=True,
-        input=input_text,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-    )
+def run(cmd: list[str], check: bool = True, capture: bool = False, input_text: str | None = None,
+        timeout: float | None = None):
+    try:
+        return subprocess.run(
+            cmd,
+            check=check,
+            text=True,
+            input=input_text,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        return subprocess.CompletedProcess(cmd, returncode=124, stdout=e.stdout or "",
+                                            stderr=(e.stderr or "") + f"\n[timed out after {timeout}s]")
 
 
 def virsh(*args: str, check: bool = True, capture: bool = False):
@@ -290,6 +303,13 @@ def ssh_opts() -> list[str]:
         "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ConnectTimeout=5",
+        # Go straight to our dedicated keypair. Without this, SSH clients on
+        # Kerberos/AD-joined hosts default to trying gssapi-with-mic first,
+        # which can hang for a long time against a throwaway VM with no
+        # matching Kerberos realm - ConnectTimeout doesn't help here since
+        # that only bounds the initial TCP connect, not post-connect auth.
+        "-o", "PreferredAuthentications=publickey",
+        "-o", "GSSAPIAuthentication=no",
         "-i", str(SSH_KEY),
     ]
 
@@ -302,6 +322,38 @@ def ensure_ssh_key() -> None:
     KNOWN_HOSTS.touch()
 
 
+def require_ssh_key() -> None:
+    """Fail clearly (instead of a raw rsync/ssh traceback) if our dedicated
+    keypair is missing - e.g. because testenv/.state was wiped by something
+    outside this script (AV/EDR, a cleanup job, manual deletion, etc.).
+
+    Regenerating a *new* keypair would NOT fix access to VMs that already
+    exist: their authorized_keys was baked in via cloud-init from the old
+    (now gone) public key, and a fresh keypair can never match it. The only
+    way forward at that point is to rebuild the VMs so cloud-init embeds the
+    newly generated key.
+    """
+    if not SSH_KEY.exists():
+        die(f"SSH keypair not found at {SSH_KEY} (testenv/.state may have been cleared). "
+            "A newly generated key would not match what's already baked into any existing "
+            "VMs, so this can't be fixed in place - run './testenv.py down --purge' (safe "
+            "even if files are already gone) followed by './testenv.py up' to rebuild cleanly.")
+
+
+def forget_known_host(ip: str) -> None:
+    """Remove any cached host key for `ip` from our known_hosts file.
+
+    Needed whenever a VM's disk is (re)created from scratch: cloud-init
+    generates brand new SSH host keys on first boot, so a stale entry from a
+    previous VM at the same IP would otherwise make every later connection
+    fail with a scary (but correct) "REMOTE HOST IDENTIFICATION HAS CHANGED"
+    error, since StrictHostKeyChecking=accept-new only auto-trusts *unknown*
+    hosts, not ones whose key just changed.
+    """
+    if KNOWN_HOSTS.exists() and shutil.which("ssh-keygen"):
+        run(["ssh-keygen", "-R", ip, "-f", str(KNOWN_HOSTS)], check=False, capture=True)
+
+
 def ssh_run(name: str, command: str, input_text: str | None = None, check: bool = True):
     ip = VMS[name]["ip"]
     return run(
@@ -310,10 +362,13 @@ def ssh_run(name: str, command: str, input_text: str | None = None, check: bool 
     )
 
 
-def ssh_test(name: str) -> bool:
+def ssh_test(name: str) -> tuple[bool, str]:
+    """Return (success, stderr) - stderr lets callers surface *why* a failed
+    attempt failed (auth rejected vs. connection refused vs. timed out)."""
     ip = VMS[name]["ip"]
-    res = run(["ssh", "-o", "BatchMode=yes", *ssh_opts(), f"{SSH_USER}@{ip}", "true"], check=False, capture=True)
-    return res.returncode == 0
+    res = run(["ssh", "-o", "BatchMode=yes", *ssh_opts(), f"{SSH_USER}@{ip}", "true"],
+              check=False, capture=True, timeout=15)
+    return res.returncode == 0, (res.stderr or "").strip()
 
 
 def rsync_push(name: str) -> None:
@@ -328,12 +383,23 @@ def rsync_push(name: str) -> None:
 def wait_for_vm_ready(name: str) -> None:
     ip = VMS[name]["ip"]
     log(f"Waiting for {name} ({ip}) to answer SSH...")
-    for _ in range(90):
-        if ssh_test(name):
+    last_err = ""
+    for attempt in range(90):
+        success, last_err = ssh_test(name)
+        if success:
+            print()
             break
+        print(".", end="", flush=True)
+        # Surface the actual failure once early on, instead of staying
+        # silent for up to 15 minutes before an unexplained timeout.
+        if attempt == 3 and last_err:
+            print()
+            warn(f"Still failing to reach {name}, last error: {last_err}")
         time.sleep(10)
     else:
-        die(f"{name} did not become reachable over SSH after 15 minutes. "
+        print()
+        die(f"{name} did not become reachable over SSH after 15 minutes"
+            + (f" (last error: {last_err})" if last_err else "") + ". "
             f"Try: virsh --connect {LIBVIRT_URI} console {name}")
     ok(f"{name} is reachable over SSH")
     log(f"Waiting for cloud-init to finish on {name}...")
@@ -426,7 +492,7 @@ def qemu_process_user() -> str:
 
 def grant_qemu_access() -> None:
     """Grant the QEMU process user traversal/read access to the directories
-    holding VM disks and seed ISOs, via POSIX ACLs.
+    holding VM disks, the base image and seed ISOs, via POSIX ACLs.
 
     Under qemu:///system, QEMU runs as a dedicated system user (not you), so
     without this it can't open files under your home directory even though
@@ -456,6 +522,29 @@ def grant_qemu_access() -> None:
         run(["setfacl", "-R", "-m", f"u:{user}:rx", str(d)], check=False, capture=True)
         run(["setfacl", "-d", "-m", f"u:{user}:rx", str(d)], check=False, capture=True)
     ok(f"Granted '{user}' traversal/read access to {STATE_DIR} (POSIX ACL, no sudo needed)")
+
+
+def reclaim_base_image_access() -> None:
+    """Re-grant our own host user read access to the shared base image.
+
+    libvirt's DAC security driver has 'dynamic_ownership' enabled by default:
+    the moment the *first* VM boots, it chown()s every file in that VM's disk
+    backing chain - including this shared base image - to the qemu runtime
+    user (and tightens the mode, dropping "other" read). From then on, *our
+    own* `qemu-img create -b <base image>` calls for the remaining VMs are
+    locked out of a file we no longer own, even though we're still the one
+    running the command (not QEMU itself).
+
+    A POSIX ACL grant survives that chown (ownership and ACLs are
+    independent), so re-asserting a named-user entry for ourselves before
+    every `qemu-img create` keeps us readable regardless of how many times
+    libvirt has reclaimed ownership in between.
+    """
+    if not shutil.which("setfacl") or not BASE_IMAGE.exists():
+        return
+    run(["setfacl", "-m", f"u:{os.getuid()}:r", str(BASE_IMAGE)], check=False, capture=True)
+
+
 
 
 def ensure_network() -> None:
@@ -498,8 +587,11 @@ def create_vm(name: str) -> None:
         ok(f"VM '{name}' already defined, skipping creation")
         return
 
+    forget_known_host(vm["ip"])
+
     log(f"Creating disk for {name} (backed by base image, {vm['disk']})")
     disk = DISKS_DIR / f"{name}.qcow2"
+    reclaim_base_image_access()
     run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(BASE_IMAGE), str(disk), vm["disk"]])
 
     log(f"Building cloud-init seed for {name} ({vm['ip']})")
@@ -657,6 +749,41 @@ def cmd_up(args: argparse.Namespace) -> None:
 
 def cmd_down(args: argparse.Namespace) -> None:
     require_cmd("virsh", "Install libvirt-client")
+
+    if not args.purge:
+        # Plain `down`: just power the VMs off. Keep domain definitions and
+        # disks intact so a later `up` can simply restart them (no
+        # re-provisioning, no re-downloading the base image).
+        for name in VMS:
+            if not vm_exists(name):
+                warn(f"VM '{name}' does not exist, skipping")
+                continue
+            if vm_running(name):
+                log(f"Shutting down VM '{name}'")
+                virsh("shutdown", name, check=False)
+            else:
+                ok(f"VM '{name}' already stopped")
+
+        deadline = time.time() + 60
+        for name in VMS:
+            while vm_exists(name) and vm_running(name) and time.time() < deadline:
+                time.sleep(2)
+            if vm_exists(name) and vm_running(name):
+                warn(f"VM '{name}' didn't shut down cleanly in time, forcing power-off")
+                virsh("destroy", name, check=False)
+            elif vm_exists(name):
+                ok(f"VM '{name}' is stopped")
+
+        ok("VMs powered off. Definitions, disks, network, base image and SSH keys are all kept.")
+        print("   Use './testenv.py up' to start them again (no reprovisioning needed), or")
+        print("   './testenv.py down --purge' to fully wipe the VMs and start clean.")
+        return
+
+    # --purge: fully wipe the VMs, their disks/seed ISOs and the network, and
+    # reset known_hosts (recreated VMs get fresh SSH host keys, so stale
+    # entries would otherwise trigger a MITM warning on the next `up`).
+    # The downloaded base image and our own SSH keypair are deliberately
+    # kept - neither needs to change just because the VMs are being rebuilt.
     for name in VMS:
         if vm_exists(name):
             log(f"Destroying VM '{name}'")
@@ -672,18 +799,18 @@ def cmd_down(args: argparse.Namespace) -> None:
         (SEEDS_DIR / f"{name}-seed.iso").unlink(missing_ok=True)
         shutil.rmtree(SEEDS_DIR / name, ignore_errors=True)
 
-    if args.purge:
-        if virsh("net-info", NETWORK_NAME, check=False, capture=True).returncode == 0:
-            log(f"Removing libvirt network '{NETWORK_NAME}'")
-            virsh("net-destroy", NETWORK_NAME, check=False)
-            virsh("net-undefine", NETWORK_NAME, check=False)
-        log("Removing downloaded base image and SSH keypair")
-        shutil.rmtree(IMAGES_DIR, ignore_errors=True)
-        shutil.rmtree(SSH_DIR, ignore_errors=True)
-        ok("Full purge complete")
-    else:
-        ok("VMs removed. Network, base image and SSH key kept for a fast ./testenv.py up next time.")
-        print("   Use './testenv.py down --purge' to remove everything, including the network and downloaded image.")
+    if virsh("net-info", NETWORK_NAME, check=False, capture=True).returncode == 0:
+        log(f"Removing libvirt network '{NETWORK_NAME}'")
+        virsh("net-destroy", NETWORK_NAME, check=False)
+        virsh("net-undefine", NETWORK_NAME, check=False)
+
+    if KNOWN_HOSTS.exists():
+        log("Resetting known_hosts (recreated VMs will have new SSH host keys)")
+        KNOWN_HOSTS.unlink()
+    SSH_DIR.mkdir(parents=True, exist_ok=True)
+    KNOWN_HOSTS.touch()
+
+    ok("Purge complete. Base image and SSH keypair kept for a fast ./testenv.py up next time.")
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -696,7 +823,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         state = virsh("domstate", name, check=False, capture=True).stdout.strip() or "unknown"
         ssh_ok = "down"
         services = "-"
-        if state == "running" and ssh_test(name):
+        if state == "running" and ssh_test(name)[0]:
             ssh_ok = "up"
             units = "tuxsec-api tuxsec-web tuxsec-syncd" if vm["role"] == "server" else "tuxsec-rootd tuxsec-agent"
             res = ssh_run(name, f"systemctl is-active {units} 2>/dev/null | paste -sd, -", check=False)
@@ -728,6 +855,7 @@ def _snapshot_repo() -> dict[str, float]:
 def cmd_sync(args: argparse.Namespace) -> None:
     require_cmd("virsh", "Install libvirt-client")
     require_cmd("rsync", "Install rsync")
+    require_ssh_key()
     targets = args.names or list(VMS)
     for name in targets:
         if name not in VMS:
@@ -767,6 +895,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
 def cmd_ssh(args: argparse.Namespace) -> None:
     if args.name not in VMS:
         die(f"Unknown VM '{args.name}'. Valid names: {', '.join(VMS)}")
+    require_ssh_key()
     ip = VMS[args.name]["ip"]
     cmd = ["ssh", *ssh_opts(), f"{SSH_USER}@{ip}", *args.command]
     os.execvp("ssh", cmd)
@@ -778,8 +907,10 @@ def main() -> None:
 
     sub.add_parser("up", help="Create/start and provision all VMs").set_defaults(func=cmd_up)
 
-    p_down = sub.add_parser("down", help="Destroy the VMs")
-    p_down.add_argument("--purge", action="store_true", help="Also remove the network, base image and SSH key")
+    p_down = sub.add_parser("down", help="Power off the VMs (use --purge to fully wipe and rebuild)")
+    p_down.add_argument("--purge", action="store_true",
+                         help="Fully undefine the VMs, remove their disks/seed ISOs and the network, "
+                              "and reset known_hosts. Keeps the downloaded base image and SSH keypair.")
     p_down.set_defaults(func=cmd_down)
 
     sub.add_parser("status", help="Show VM state, SSH reachability and service status").set_defaults(func=cmd_status)

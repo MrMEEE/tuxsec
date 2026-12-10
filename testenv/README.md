@@ -130,8 +130,13 @@ automatically.
 ./testenv.py status                       # VM state, SSH reachability, service status
 ./testenv.py ssh tuxsec-server             # SSH shell on a VM
 ./testenv.py ssh tuxsec-client1 -- journalctl -u tuxsec-agent -f
-./testenv.py down                          # destroy the 3 VMs (keeps network/base image)
-./testenv.py down --purge                  # also remove the network, base image and SSH key
+./testenv.py down                          # power off the 3 VMs (keeps domains, disks,
+                                            # network, base image, SSH keys - `up` just
+                                            # restarts them, no reprovisioning)
+./testenv.py down --purge                  # fully undefine the VMs and remove their disks/
+                                            # seed ISOs and the network, and reset
+                                            # known_hosts (recreated VMs get new SSH host
+                                            # keys). Keeps the base image and SSH keypair.
 ```
 
 Direct `virsh`/`ssh` access also works, e.g.:
