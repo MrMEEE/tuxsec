@@ -1,6 +1,6 @@
 # TuxSec Agent Configuration
 
-# Connection mode: pull, push, or ssh
+# Connection mode: pull or push
 mode: pull
 
 # Server connection settings (for pull mode)

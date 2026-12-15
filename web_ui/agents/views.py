@@ -134,23 +134,18 @@ def agent_status(request, agent_id):
     
     try:
         # Send status request to agent based on connection type
-        if agent.connection_type in ['server_to_agent', 'ssh']:
+        if agent.connection_type == 'server_to_agent':
             # Direct communication with agent
             async def get_status():
-                async with httpx.AsyncClient() as client:
-                    if agent.connection_type == 'ssh':
-                        # For SSH, we need to use connection manager
-                        # For now, return basic info
-                        return {
-                            'status': 'connected',
-                            'connection_type': 'ssh',
-                            'message': 'SSH status check not yet implemented'
-                        }
-                    else:
-                        # Direct HTTPS connection to agent
-                        url = f"https://{agent.ip_address}:{agent.agent_port}/api/status"
-                        response = await client.get(url, timeout=10, verify=False)
-                        return response.json()
+                from django.conf import settings
+                import os
+                ca_path = getattr(settings, 'AGENT_CA_CERT_PATH', None)
+                verify = ca_path if ca_path and os.path.exists(ca_path) else True
+                async with httpx.AsyncClient(verify=verify) as client:
+                    # Direct HTTPS connection to agent
+                    url = f"https://{agent.ip_address}:{agent.agent_port}/api/status"
+                    response = await client.get(url, timeout=10)
+                    return response.json()
             
             # Run async function
             loop = asyncio.new_event_loop()
@@ -709,47 +704,6 @@ def agent_sync_firewall(request, agent_id):
             'success': False,
             'error': f'Sync failed: {str(e)}'
         })
-
-
-def test_ssh_connection(agent):
-    """Test SSH connection to agent."""
-    import paramiko
-    
-    try:
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        
-        connect_kwargs = {
-            'hostname': agent.ip_address,
-            'port': agent.port,
-            'username': agent.ssh_username,
-            'timeout': 10,
-        }
-        
-        if agent.ssh_key_path:
-            connect_kwargs['key_filename'] = agent.ssh_key_path
-        elif agent.ssh_password:
-            connect_kwargs['password'] = agent.ssh_password
-        
-        ssh.connect(**connect_kwargs)
-        
-        # Test firewalld availability
-        stdin, stdout, stderr = ssh.exec_command('systemctl is-active firewalld')
-        firewalld_status = stdout.read().decode().strip()
-        
-        ssh.close()
-        
-        return {
-            'success': True,
-            'connection_type': 'SSH',
-            'firewalld_active': firewalld_status == 'active',
-            'message': f'SSH connection successful. Firewalld status: {firewalld_status}'
-        }
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'SSH connection failed: {str(e)}'
-        }
 
 
 def test_agent_connection(agent):

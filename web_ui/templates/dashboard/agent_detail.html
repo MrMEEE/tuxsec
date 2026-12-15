@@ -200,9 +200,7 @@
                             <div class="mb-3">
                                 <label class="form-label fw-bold">Connection Type:</label>
                                 <div>
-                                    {% if agent.connection_type == 'ssh' %}
-                                        <i class="fas fa-terminal text-warning me-2"></i>SSH Connection
-                                    {% elif agent.connection_type == 'server_to_agent' %}
+                                    {% if agent.connection_type == 'server_to_agent' %}
                                         <i class="fas fa-arrow-left text-success me-2"></i>Server connects to Agent
                                     {% else %}
                                         <i class="fas fa-arrow-right text-primary me-2"></i>Agent connects to Server
@@ -224,11 +222,7 @@
                             <div class="mb-3">
                                 <label class="form-label fw-bold">Agent Version:</label>
                                 <div data-field="version">
-                                    {% if agent.connection_type == 'ssh' %}
-                                        <span class="text-muted">None/SSH</span>
-                                    {% else %}
-                                        {{ agent.version|default:"Unknown" }}
-                                    {% endif %}
+                                    {{ agent.version|default:"Unknown" }}
                                 </div>
                             </div>
                             <div class="mb-3">

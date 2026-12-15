@@ -36,14 +36,9 @@ The userspace agent handles all network communication and delegates privileged o
    - Reports results back to server
 
 2. **Push Mode** - Server initiates connections to agent
-   - Agent listens on configured port (default: 8443)
+   - Agent listens on a mutually-authenticated TLS port (default: 8443)
    - Server pushes jobs to agent
    - Agent executes through root daemon and returns results
-
-3. **SSH Mode** - Server connects via SSH
-   - Server uses SSH to connect as `tuxsec` user
-   - Commands executed through `tuxsec-cli` tool
-   - CLI communicates with root daemon
 
 ## Installation
 
@@ -169,7 +164,7 @@ sudo tail -f /var/log/tuxsec/agent.log
 
 ### Using the CLI
 
-The `tuxsec-cli` tool provides command-line access to the agent (useful for SSH mode):
+The `tuxsec-cli` tool provides command-line access to the agent (useful for manual/administrative use on the managed host):
 
 ```bash
 # Get system information
@@ -257,9 +252,10 @@ self.registry.register_module(mymodule)
 
 ### Network Communication
 
-- TLS/SSL for all network communication (pull/push modes)
+- TLS for all network communication (pull/push modes)
 - API key authentication
-- Certificate-based authentication for SSH mode
+- Push mode requires mutual TLS (client certificate verified against the
+  server's CA) in addition to the API key
 
 ### File Permissions
 
@@ -338,26 +334,13 @@ sudo ls -la /var/run/tuxsec/
 
 ### Push Mode
 ```
-[TuxSec Server] --- HTTPS ---> [tuxsec-agent (unprivileged)]
+[TuxSec Server] --- mTLS ---> [tuxsec-agent (unprivileged)]
                                         |
                                    Unix Socket
                                         |
                                [tuxsec-rootd (root)]
                                         |
                                    [Firewalld, SELinux, etc.]
-```
-
-### SSH Mode
-```
-[TuxSec Server] --- SSH ---> [tuxsec user shell]
-                                     |
-                                [tuxsec-cli]
-                                     |
-                                Unix Socket
-                                     |
-                            [tuxsec-rootd (root)]
-                                     |
-                                [Firewalld, SELinux, etc.]
 ```
 
 ## License

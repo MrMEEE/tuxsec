@@ -176,6 +176,12 @@ CHANNEL_LAYERS = {
 CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'redis://localhost:6379/1')
 CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', 'redis://localhost:6379/1')
 
+# CA certificate used to verify agent TLS certificates when the server
+# connects out to an agent in push mode (ServerToAgentManager). Matches the
+# CA generated/used by shared.crypto.CertificateManager for agent cert
+# issuance (see api_server/routers/agents.py).
+AGENT_CA_CERT_PATH = os.environ.get('CA_CERT_PATH', str(BASE_DIR.parent / 'certs' / 'ca.crt'))
+
 # Logging
 LOGGING = {
     'version': 1,

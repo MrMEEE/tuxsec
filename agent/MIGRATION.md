@@ -73,7 +73,11 @@ The TuxSec agent has been completely redesigned with a new two-component archite
 **Connection Modes:**
 1. **Pull Mode** - Agent polls server for jobs
 2. **Push Mode** - Server pushes jobs to agent
-3. **SSH Mode** - Server executes commands via SSH
+
+> SSH Mode (server executes commands via SSH) was supported at the time
+> this guide was written but has since been removed for security reasons
+> (it bypassed the rootd/agent privilege separation and was vulnerable to
+> command injection). Use Pull or Push mode.
 
 ## Migration Steps
 
@@ -167,9 +171,9 @@ The server needs to understand the new agent architecture:
      }
      ```
 
-3. **SSH Mode**:
-   - SSH user is now `tuxsec` (not root)
-   - Commands executed via `tuxsec-cli`:
+3. **SSH Mode** (historical - removed, see note above):
+   - SSH user was `tuxsec` (not root)
+   - Commands were executed via `tuxsec-cli`:
      ```bash
      ssh tuxsec@agent-host tuxsec-cli execute firewalld add_service \
        --param zone=public --param service=http

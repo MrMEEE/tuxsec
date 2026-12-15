@@ -19,6 +19,21 @@ ProtectHome=yes
 NoNewPrivileges=true
 ReadWritePaths=/var/log/tuxsec
 
+# Additional sandboxing. This process is an unprivileged network client
+# (talks to the server and to tuxsec-rootd over a Unix socket) with no
+# legitimate need for any Linux capability, so the bounding set can be
+# safely emptied entirely.
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+
 # Ensure directories exist
 ExecStartPre=/bin/mkdir -p /var/log/tuxsec
 ExecStartPre=/bin/chown tuxsec:tuxsec /var/log/tuxsec

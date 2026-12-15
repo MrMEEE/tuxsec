@@ -1,10 +1,8 @@
-c Root Daemon (tuxsec-rootd)
-s root and exposes system management capabilities through
+"""
+TuxSec Root Daemon (tuxsec-rootd)
 
-
-
-
- socket. It uses a modular architecture where each module provides
+Runs as root and exposes system management capabilities through a Unix
+socket. It uses a modular architecture where each module provides
 specific functionality (firewalld, SELinux, AIDE, etc.).
 
 Security features:
@@ -12,6 +10,10 @@ Security features:
 - No arbitrary command execution
 - Unix socket with strict permissions
 - Request validation and sanitization
+- SO_PEERCRED-based UID verification of connecting processes
+- Per-command timeouts, connection/message/response size limits
+- Replay protection via request_id tracking
+- Dedicated audit log for every executed command
 """
 
 import os
@@ -21,15 +23,26 @@ import signal
 import logging
 import json
 import threading
+import time
+import struct
+import pwd
 import importlib
 import pkgutil
 import grp
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from pathlib import Path
 from typing import Optional
 import uuid
 
 from .base_module import ModuleRegistry
 from .protocol import Message, MessageType, CommandRequest, CommandResponse
+
+# --- Hardening limits/defaults (see SECURITY_ENHANCEMENTS.md) -------------
+MAX_MESSAGE_BYTES = 1 * 1024 * 1024        # 1MB - cap incoming request size
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024      # 10MB - cap outgoing response size
+MAX_CONCURRENT_CONNECTIONS = 10            # concurrent client connections
+COMMAND_TIMEOUT_SECONDS = 60               # per-command execution timeout
+REPLAY_WINDOW_SECONDS = 300                # request_id replay-protection window
 
 
 class RootDaemon:
@@ -41,6 +54,24 @@ class RootDaemon:
         self.server_socket: Optional[socket.socket] = None
         self.registry = ModuleRegistry()
         self.logger = self._setup_logging()
+        self.audit_logger = self._setup_audit_logging()
+        
+        # Connection limiting
+        self._connection_count = 0
+        self._connection_lock = threading.Lock()
+        
+        # Replay protection: request_id -> first-seen timestamp
+        self._seen_request_ids = {}
+        self._seen_request_ids_lock = threading.Lock()
+        
+        # Bounded executor for per-command timeout enforcement. A stuck
+        # module call leaks one worker thread rather than blocking the
+        # daemon - acceptable since MAX_CONCURRENT_CONNECTIONS already
+        # bounds how many client threads (and therefore command executions)
+        # can be in flight at once.
+        self._command_executor = ThreadPoolExecutor(
+            max_workers=MAX_CONCURRENT_CONNECTIONS, thread_name_prefix="tuxsec-rootd-cmd"
+        )
         
         # Setup signal handlers
         signal.signal(signal.SIGTERM, self._handle_shutdown)
@@ -57,6 +88,22 @@ class RootDaemon:
             ]
         )
         return logging.getLogger('tuxsec-rootd')
+    
+    def _setup_audit_logging(self) -> logging.Logger:
+        """Setup a dedicated, separate audit log for every executed command.
+
+        Kept on its own logger/handler (not mixed into the general daemon
+        log) so it can be given its own retention/access policy. Uses the
+        same directory as the general log, consistent with how
+        install.sh/systemd units already manage /var/log/tuxsec permissions.
+        """
+        audit_logger = logging.getLogger('tuxsec-rootd.audit')
+        audit_logger.setLevel(logging.INFO)
+        audit_logger.propagate = False  # don't also emit to the general log/stdout
+        handler = logging.FileHandler('/var/log/tuxsec/audit.log')
+        handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+        audit_logger.addHandler(handler)
+        return audit_logger
     
     def _load_modules(self):
         """Load and register all available modules dynamically."""
@@ -159,6 +206,22 @@ class RootDaemon:
                 # Accept connections
                 client_socket, _ = self.server_socket.accept()
                 
+                with self._connection_lock:
+                    if self._connection_count >= MAX_CONCURRENT_CONNECTIONS:
+                        self.logger.warning(
+                            f"Rejecting connection: {MAX_CONCURRENT_CONNECTIONS} concurrent "
+                            "connections already in progress"
+                        )
+                        try:
+                            error = Message(type=MessageType.ERROR, request_id="unknown",
+                                            data={'error': 'Server busy, too many concurrent connections'})
+                            client_socket.sendall((error.to_json() + '\n').encode('utf-8'))
+                        except Exception:
+                            pass
+                        client_socket.close()
+                        continue
+                    self._connection_count += 1
+                
                 # Handle in a thread
                 thread = threading.Thread(
                     target=self._handle_client,
@@ -171,16 +234,66 @@ class RootDaemon:
                 if self.running:
                     self.logger.error(f"Error accepting connection: {e}")
     
+    def _get_peer_credentials(self, client_socket: socket.socket):
+        """Return (pid, uid, gid) of the connecting process via SO_PEERCRED."""
+        creds = client_socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+        pid, uid, gid = struct.unpack('3i', creds)
+        return pid, uid, gid
+    
+    def _is_authorized_uid(self, uid: int) -> bool:
+        """Only the 'tuxsec' service user (or root, e.g. tuxsec-cli run by an
+        administrator) may talk to the root daemon. Unix socket file-mode
+        permissions (0660, group tuxsec) already gate this at connect() time;
+        this is an explicit, defense-in-depth re-check of the actual
+        connecting process identity rather than relying on group membership
+        alone."""
+        if uid == 0:
+            return True
+        try:
+            return uid == pwd.getpwnam('tuxsec').pw_uid
+        except KeyError:
+            self.logger.warning("User 'tuxsec' not found; only root (uid 0) is authorized")
+            return False
+    
     def _handle_client(self, client_socket: socket.socket):
         """Handle a client connection."""
         try:
-            # Receive data
+            # Verify the connecting process identity via SO_PEERCRED before
+            # doing anything else with this connection.
+            try:
+                pid, uid, gid = self._get_peer_credentials(client_socket)
+            except OSError as e:
+                self.logger.error(f"Could not read peer credentials: {e}")
+                return
+            
+            if not self._is_authorized_uid(uid):
+                self.logger.warning(f"Rejected connection from unauthorized uid={uid} gid={gid} pid={pid}")
+                try:
+                    error = Message(type=MessageType.ERROR, request_id="unknown",
+                                    data={'error': 'Unauthorized'})
+                    client_socket.sendall((error.to_json() + '\n').encode('utf-8'))
+                except Exception:
+                    pass
+                return
+            
+            # Receive data (bounded - reject oversized requests instead of
+            # buffering unbounded attacker-controlled input)
             data = b""
             while True:
                 chunk = client_socket.recv(4096)
                 if not chunk:
                     break
                 data += chunk
+                
+                if len(data) > MAX_MESSAGE_BYTES:
+                    self.logger.warning(f"Rejecting oversized request from uid={uid} ({len(data)} bytes)")
+                    try:
+                        error = Message(type=MessageType.ERROR, request_id="unknown",
+                                        data={'error': f'Request too large (max {MAX_MESSAGE_BYTES} bytes)'})
+                        client_socket.sendall((error.to_json() + '\n').encode('utf-8'))
+                    except Exception:
+                        pass
+                    return
                 
                 # Check if we have a complete message (ends with newline)
                 if b'\n' in data:
@@ -203,11 +316,38 @@ class RootDaemon:
                 client_socket.sendall((response.to_json() + '\n').encode('utf-8'))
                 return
             
+            # Replay protection: reject a request_id we've already processed
+            # within the replay window.
+            if self._is_replayed_request(message.request_id):
+                self.logger.warning(f"Rejected replayed request_id={message.request_id} from uid={uid}")
+                response = Message(
+                    type=MessageType.ERROR,
+                    request_id=message.request_id,
+                    data={'error': 'Duplicate/replayed request_id'}
+                )
+                client_socket.sendall((response.to_json() + '\n').encode('utf-8'))
+                return
+            
             # Process message
-            response = self._process_message(message)
+            response = self._process_message(message, uid=uid)
+            
+            # Enforce a maximum response size rather than sending an
+            # unbounded reply back to the client.
+            response_json = response.to_json()
+            if len(response_json.encode('utf-8')) > MAX_RESPONSE_BYTES:
+                self.logger.error(
+                    f"Response for request_id={message.request_id} exceeds {MAX_RESPONSE_BYTES} "
+                    "bytes - rejecting instead of sending an oversized reply"
+                )
+                response = Message(
+                    type=MessageType.ERROR,
+                    request_id=message.request_id,
+                    data={'error': f'Response too large (max {MAX_RESPONSE_BYTES} bytes)'}
+                )
+                response_json = response.to_json()
             
             # Send response
-            client_socket.sendall((response.to_json() + '\n').encode('utf-8'))
+            client_socket.sendall((response_json + '\n').encode('utf-8'))
             
         except json.JSONDecodeError as e:
             self.logger.error(f"JSON decode error: {e}")
@@ -221,8 +361,25 @@ class RootDaemon:
             self.logger.error(f"Error handling client: {e}")
         finally:
             client_socket.close()
+            with self._connection_lock:
+                self._connection_count -= 1
     
-    def _process_message(self, message: Message) -> Message:
+    def _is_replayed_request(self, request_id: str) -> bool:
+        """Track recently-seen request_ids and reject duplicates within
+        REPLAY_WINDOW_SECONDS. Prunes stale entries opportunistically."""
+        now = time.time()
+        with self._seen_request_ids_lock:
+            # Prune old entries
+            stale = [rid for rid, ts in self._seen_request_ids.items() if now - ts > REPLAY_WINDOW_SECONDS]
+            for rid in stale:
+                del self._seen_request_ids[rid]
+            
+            if request_id in self._seen_request_ids:
+                return True
+            self._seen_request_ids[request_id] = now
+            return False
+    
+    def _process_message(self, message: Message, uid: int = -1) -> Message:
         """Process a message and return response."""
         try:
             msg_type = message.type
@@ -285,7 +442,7 @@ class RootDaemon:
                 )
             
             elif msg_type == MessageType.EXECUTE_COMMAND:
-                return self._execute_command(message)
+                return self._execute_command(message, uid=uid)
             
             else:
                 return Message(
@@ -302,13 +459,28 @@ class RootDaemon:
                 data={'error': str(e)}
             )
     
-    def _execute_command(self, message: Message) -> Message:
+    @staticmethod
+    def _sanitize_params_for_audit(params: dict) -> dict:
+        """Redact values of parameters whose name suggests sensitive content
+        before writing them to the audit log."""
+        sensitive_markers = ('password', 'secret', 'key', 'token', 'credential')
+        sanitized = {}
+        for k, v in (params or {}).items():
+            if any(marker in k.lower() for marker in sensitive_markers):
+                sanitized[k] = '***REDACTED***'
+            else:
+                sanitized[k] = v
+        return sanitized
+    
+    def _execute_command(self, message: Message, uid: int = -1) -> Message:
         """Execute a module command."""
+        command = None
         try:
             # Parse command request
             command = CommandRequest.from_dict(message.data)
             
-            # Validate command
+            # Validate command (shape + module-declared capability/required
+            # parameter checks - see BaseModule.validate_command)
             is_valid, error = command.validate()
             if not is_valid:
                 return Message(
@@ -326,9 +498,41 @@ class RootDaemon:
                     data={'error': f'Module not found: {command.module}'}
                 )
             
-            # Execute command
+            is_valid, error = module.validate_command(command)
+            if not is_valid:
+                return Message(
+                    type=MessageType.ERROR,
+                    request_id=message.request_id,
+                    data={'error': error}
+                )
+            
+            # Execute command with a bounded timeout so a stuck module call
+            # can't hang the whole daemon indefinitely.
             self.logger.info(f"Executing: {command.module}.{command.action}")
-            result = module.execute_command(command)
+            future = self._command_executor.submit(module.execute_command, command)
+            try:
+                result = future.result(timeout=COMMAND_TIMEOUT_SECONDS)
+            except FutureTimeoutError:
+                self.logger.error(
+                    f"Command {command.module}.{command.action} timed out after "
+                    f"{COMMAND_TIMEOUT_SECONDS}s"
+                )
+                self.audit_logger.info(json.dumps({
+                    'uid': uid, 'module': command.module, 'action': command.action,
+                    'params': self._sanitize_params_for_audit(command.parameters),
+                    'success': False, 'error': 'timeout',
+                }))
+                return Message(
+                    type=MessageType.ERROR,
+                    request_id=message.request_id,
+                    data={'error': f'Command timed out after {COMMAND_TIMEOUT_SECONDS} seconds'}
+                )
+            
+            self.audit_logger.info(json.dumps({
+                'uid': uid, 'module': command.module, 'action': command.action,
+                'params': self._sanitize_params_for_audit(command.parameters),
+                'success': result.success, 'error': result.error,
+            }))
             
             return Message(
                 type=MessageType.SUCCESS if result.success else MessageType.ERROR,
@@ -338,6 +542,12 @@ class RootDaemon:
             
         except Exception as e:
             self.logger.error(f"Error executing command: {e}")
+            if command is not None:
+                self.audit_logger.info(json.dumps({
+                    'uid': uid, 'module': command.module, 'action': command.action,
+                    'params': self._sanitize_params_for_audit(command.parameters),
+                    'success': False, 'error': str(e),
+                }))
             return Message(
                 type=MessageType.ERROR,
                 request_id=message.request_id,
@@ -356,6 +566,10 @@ class RootDaemon:
         
         # Shutdown all modules
         self.registry.shutdown_all()
+        
+        # Shutdown the command-execution thread pool (don't block
+        # indefinitely on any already-timed-out stuck module call)
+        self._command_executor.shutdown(wait=False, cancel_futures=True)
         
         # Close socket
         if self.server_socket:

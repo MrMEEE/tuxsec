@@ -240,42 +240,9 @@ def configure_push_mode():
     return config
 
 
-def configure_ssh_mode():
-    """Configure SSH mode settings."""
-    print_header("SSH Mode Configuration")
-    print_info("In SSH mode, the TuxSec server connects via SSH.")
-    print_info("Commands are executed through the tuxsec-cli tool.\n")
-    
-    config = {}
-    config['mode'] = 'ssh'
-    
-    print_info("For SSH mode, you need to:")
-    print_info("1. Add the TuxSec server's SSH public key to ~tuxsec/.ssh/authorized_keys")
-    print_info("2. Ensure the tuxsec user can execute tuxsec-cli")
-    print_info("3. Configure the server to use SSH connection type for this agent\n")
-    
-    # SSH doesn't need much config, but we still track the server URL
-    config['server_url'] = get_input(
-        "TuxSec Server URL (for reference)",
-        "https://tuxsec.example.com"
-    )
-    
-    config['agent_id'] = None
-    config['api_key'] = None
-    
-    return config
-
-
 def configure_ssl_certs(config):
     """Configure SSL certificate paths."""
     print_header("SSL/TLS Configuration")
-    
-    if config['mode'] == 'ssh':
-        print_info("SSH mode doesn't require SSL certificates for the agent.")
-        config['ssl_cert'] = None
-        config['ssl_key'] = None
-        config['ca_cert'] = None
-        return
     
     print_info("SSL/TLS certificates are needed for secure communication.\n")
     
@@ -395,11 +362,6 @@ def show_next_steps(config):
         if not config.get('agent_id'):
             print_info("2. Register the agent with your TuxSec server")
     
-    elif config['mode'] == 'ssh':
-        print_info("1. Add TuxSec server's SSH public key to ~tuxsec/.ssh/authorized_keys")
-        print_info("2. Configure the agent in TuxSec server web UI with SSH connection type")
-        print_info("3. Test SSH connection: ssh tuxsec@" + get_hostname())
-    
     print_info("\nCheck service status:")
     print_info("  systemctl status tuxsec-rootd")
     print_info("  systemctl status tuxsec-agent")
@@ -429,17 +391,15 @@ def main():
     print_header("Connection Mode")
     mode = get_choice(
         "Select connection mode",
-        ["pull", "push", "ssh"],
+        ["pull", "push"],
         "pull"
     )
     
     # Configure based on mode
     if mode == "pull":
         config = configure_pull_mode()
-    elif mode == "push":
-        config = configure_push_mode()
     else:
-        config = configure_ssh_mode()
+        config = configure_push_mode()
     
     # SSL/TLS configuration
     configure_ssl_certs(config)

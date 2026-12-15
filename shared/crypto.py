@@ -296,6 +296,26 @@ def setup_ssl_context(cert_path: str, key_path: str, ca_cert_path: Optional[str]
     return context
 
 
+def setup_server_ssl_context(cert_path: str, key_path: str, ca_cert_path: Optional[str] = None) -> ssl.SSLContext:
+    """Create a server-side SSL context for a TCP listener (e.g. agent push mode).
+
+    Unlike setup_ssl_context (built for ssl.Purpose.SERVER_AUTH - a client
+    verifying a server), this uses ssl.Purpose.CLIENT_AUTH, the correct
+    purpose for a listener verifying incoming client connections. When
+    ca_cert_path is provided, client certificates are required (mutual TLS):
+    only clients presenting a certificate signed by that CA are accepted.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert_path, key_path)
+    
+    if ca_cert_path:
+        context.load_verify_locations(ca_cert_path)
+        context.verify_mode = ssl.CERT_REQUIRED
+    
+    return context
+
+
 def get_local_ip() -> str:
     """Get the local IP address of the machine."""
     try:

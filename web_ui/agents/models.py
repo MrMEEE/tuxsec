@@ -7,7 +7,6 @@ class Agent(models.Model):
     CONNECTION_TYPES = [
         ('agent_to_server', 'Agent connects to Server'),
         ('server_to_agent', 'Server connects to Agent'),
-        ('ssh', 'SSH Connection'),
     ]
     
     STATUS_CHOICES = [
@@ -29,11 +28,6 @@ class Agent(models.Model):
     certificate = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
-    
-    # SSH connection fields
-    ssh_username = models.CharField(max_length=100, blank=True, help_text="Username for SSH connections")
-    ssh_private_key = models.TextField(blank=True, help_text="SSH private key content (PEM format)")
-    ssh_password = models.CharField(max_length=255, blank=True, help_text="SSH password (use key-based auth when possible)")
     
     # Agent endpoint fields (for server_to_agent connections)
     agent_port = models.IntegerField(default=8444, help_text="Port where agent listens for connections")
@@ -105,8 +99,6 @@ class Agent(models.Model):
         """Get the connection endpoint based on connection type"""
         if self.connection_type == 'server_to_agent':
             return f"{self.ip_address}:{self.agent_port}"
-        elif self.connection_type == 'ssh':
-            return f"{self.ssh_username}@{self.ip_address}:{self.port}"
         else:  # agent_to_server
             return f"Server listens for {self.hostname}"
 

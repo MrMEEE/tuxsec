@@ -3,6 +3,7 @@ API views for agent communication.
 """
 import json
 import asyncio
+import hmac
 from datetime import datetime
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -115,13 +116,15 @@ def agent_register(request):
         "hostname": "agent-hostname",
         "ip_address": "192.168.1.100",
         "os_info": "Ubuntu 22.04",
-        "firewalld_version": "1.2.0"
+        "firewalld_version": "1.2.0",
+        "api_key": "<existing agent's current api_key>"  # required only when re-registering
     }
     """
     try:
         data = json.loads(request.body)
         hostname = data.get('hostname')
         ip_address = data.get('ip_address')
+        provided_key = data.get('api_key') or ''
         
         if not hostname or not ip_address:
             return JsonResponse({
@@ -136,6 +139,18 @@ def agent_register(request):
         ).first()
         
         if existing_agent:
+            # Re-registering an existing agent requires proving possession of
+            # its current api_key first - hostname/ip_address are not secret,
+            # so without this check anyone who knows (or scans for) them could
+            # harvest a real agent's api_key via this endpoint.
+            stored_key = existing_agent.agent_api_key or ''
+            if not stored_key or not provided_key or not hmac.compare_digest(provided_key, stored_key):
+                return JsonResponse({
+                    'success': False,
+                    'error': 'An agent with this hostname/ip_address is already registered; '
+                             'a valid api_key is required to re-register'
+                }, status=401)
+            
             # Update existing agent
             agent = existing_agent
             agent.operating_system = data.get('os_info', agent.operating_system)
@@ -183,6 +198,12 @@ class AgentCommandAPI(View):
     
     def post(self, request, agent_id):
         """Execute a command on an agent."""
+        if not request.user.is_authenticated:
+            return JsonResponse({
+                'success': False,
+                'error': 'Authentication required'
+            }, status=401)
+        
         try:
             data = json.loads(request.body)
             command = data.get('command')
@@ -206,8 +227,8 @@ class AgentCommandAPI(View):
             # Get connection manager and execute command
             manager = get_connection_manager(agent)
             
-            # For synchronous execution (SSH, HTTP), execute immediately
-            if agent.connection_type in ['ssh', 'server_to_agent']:
+            # For synchronous execution (push mode), execute immediately
+            if agent.connection_type == 'server_to_agent':
                 result = asyncio.run(manager.execute_command(command, parameters))
                 return JsonResponse(result)
             else:

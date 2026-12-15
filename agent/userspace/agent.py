@@ -5,10 +5,10 @@ TuxSec Agent - Userspace Component
 This component runs as an unprivileged user (tuxsec) and acts as the bridge
 between the TuxSec server and the root daemon.
 
-Supports three connection modes:
+Supports two connection modes:
 1. Pull mode: Initiates connections to server and polls for jobs
-2. Push mode: Opens a port and accepts connections from server
-3. SSH mode: Accepts jobs through SSH commands from server
+2. Push mode: Opens a mutually-authenticated TLS port and accepts job
+   requests pushed from the server
 
 All privileged operations are delegated to the root daemon via Unix socket.
 """
@@ -18,6 +18,7 @@ import sys
 import asyncio
 import signal
 import argparse
+import hmac
 import logging
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -25,6 +26,10 @@ import yaml
 import httpx
 
 from .rootd_client import RootDaemonClient
+
+# Add parent directory to path for shared imports (shared.crypto)
+sys.path.append(str(Path(__file__).parent.parent.parent))
+from shared.crypto import setup_server_ssl_context
 
 
 class AgentConfig:
@@ -39,7 +44,7 @@ class AgentConfig:
         if not os.path.exists(self.config_file):
             # Return default config
             return {
-                'mode': 'pull',  # pull, push, or ssh
+                'mode': 'pull',  # pull or push
                 'server_url': 'https://tuxsec.example.com',
                 'agent_id': None,
                 'api_key': None,
@@ -135,8 +140,6 @@ class TuxSecAgent:
             await self._run_pull_mode()
         elif mode == 'push':
             await self._run_push_mode()
-        elif mode == 'ssh':
-            await self._run_ssh_mode()
         else:
             self.logger.error(f"Unknown mode: {mode}")
             sys.exit(1)
@@ -196,6 +199,26 @@ class TuxSecAgent:
         
         listen_host = self.config.get('listen_host', '0.0.0.0')
         listen_port = self.config.get('listen_port', 8443)
+        ssl_cert = self.config.get('ssl_cert')
+        ssl_key = self.config.get('ssl_key')
+        ca_cert = self.config.get('ca_cert')
+        
+        if not ssl_cert or not ssl_key or not os.path.exists(ssl_cert) or not os.path.exists(ssl_key):
+            self.logger.error(
+                "Push mode requires ssl_cert/ssl_key to be configured and present on disk "
+                f"(ssl_cert={ssl_cert}, ssl_key={ssl_key}). Refusing to start an unencrypted "
+                "listener. Issue agent certificates and set ssl_cert/ssl_key/ca_cert in agent.yaml."
+            )
+            sys.exit(1)
+        if not ca_cert or not os.path.exists(ca_cert):
+            self.logger.error(
+                f"Push mode requires ca_cert to be configured and present on disk (ca_cert={ca_cert}) "
+                "so client certificates from the server can be verified (mutual TLS). Refusing to "
+                "start a listener that would accept unauthenticated connections."
+            )
+            sys.exit(1)
+        
+        ssl_context = setup_server_ssl_context(ssl_cert, ssl_key, ca_cert)
         
         from aiohttp import web
         
@@ -206,11 +229,10 @@ class TuxSecAgent:
         runner = web.AppRunner(app)
         await runner.setup()
         
-        # TODO: Setup SSL context
-        site = web.TCPSite(runner, listen_host, listen_port)
+        site = web.TCPSite(runner, listen_host, listen_port, ssl_context=ssl_context)
         await site.start()
         
-        self.logger.info(f"Listening on {listen_host}:{listen_port}")
+        self.logger.info(f"Listening on {listen_host}:{listen_port} (mTLS required)")
         
         # Keep running
         while self.running:
@@ -218,36 +240,50 @@ class TuxSecAgent:
         
         await runner.cleanup()
     
-    async def _run_ssh_mode(self):
-        """Run in SSH mode - wait for SSH commands."""
-        self.logger.info("Running in SSH mode")
-        self.logger.info("Agent ready to accept SSH commands")
-        
-        # In SSH mode, the agent just stays running and waits for
-        # commands to come through the CLI interface
-        while self.running:
-            await asyncio.sleep(1)
-    
     async def _handle_push_request(self, request):
         """Handle incoming push request."""
         from aiohttp import web
         
         try:
-            # TODO: Verify API key
+            provided_key = request.headers.get('X-API-Key', '')
+            expected_key = self.config.get('api_key') or ''
+            
+            if not expected_key or not provided_key or not hmac.compare_digest(provided_key, expected_key):
+                self.logger.warning("Rejected push request: missing or invalid X-API-Key")
+                return web.json_response({'error': 'Unauthorized'}, status=401)
             
             data = await request.json()
-            job = data.get('job')
-            
-            if not job:
-                return web.json_response({'error': 'No job provided'}, status=400)
-            
-            result = await self._execute_job(job)
+            result = await self._execute_job(data)
             
             return web.json_response(result)
             
         except Exception as e:
             self.logger.error(f"Error handling push request: {e}")
             return web.json_response({'error': str(e)}, status=500)
+    
+    async def _execute_job(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Execute a module/action/params job received via push mode.
+
+        Expects the same shape the server's push-mode client sends:
+        {'module': ..., 'action': ..., 'params': {...}}. Returns a
+        {'success': bool, 'result'|'error': ...} dict matching what the
+        server's ServerToAgentManager.execute_command expects back.
+        """
+        module = data.get('module')
+        action = data.get('action')
+        params = data.get('params', {})
+        
+        if not module or not action:
+            return {'success': False, 'error': 'module and action are required'}
+        
+        self.logger.info(f"Executing pushed job: {module}.{action}")
+        
+        try:
+            result = self.rootd_client.execute_command(module, action, params)
+            return {'success': True, 'result': result}
+        except Exception as e:
+            self.logger.error(f"Error executing pushed job {module}.{action}: {e}")
+            return {'success': False, 'error': str(e)}
     
     async def _handle_health_check(self, request):
         """Handle health check request."""
@@ -345,7 +381,7 @@ def main():
     )
     parser.add_argument(
         '--mode',
-        choices=['pull', 'push', 'ssh'],
+        choices=['pull', 'push'],
         help='Agent mode (overrides config file)'
     )
     

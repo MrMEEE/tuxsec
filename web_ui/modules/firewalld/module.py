@@ -583,123 +583,23 @@ class FirewalldModule(BaseModule):
     def get_module_status(self, agent):
         """
         Get the runtime status of firewalld on the agent.
-        
+
         Args:
             agent: The Agent instance
-            
+
         Returns:
             Dict with status information
         """
-        import paramiko
-        import json
-        from io import StringIO
-        
-        try:
-            # For SSH mode, use paramiko directly (synchronous)
-            if agent.connection_type == 'ssh':
-                ssh_client = paramiko.SSHClient()
-                ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-                
-                connect_kwargs = {
-                    'hostname': agent.ip_address,
-                    'port': agent.port,
-                    'username': agent.ssh_username,
-                    'timeout': 10,
-                }
-                
-                # Handle SSH private key
-                if agent.ssh_private_key:
-                    try:
-                        key_file = StringIO(agent.ssh_private_key)
-                        pkey = paramiko.RSAKey.from_private_key(key_file)
-                        connect_kwargs['pkey'] = pkey
-                    except Exception:
-                        try:
-                            key_file = StringIO(agent.ssh_private_key)
-                            pkey = paramiko.Ed25519Key.from_private_key(key_file)
-                            connect_kwargs['pkey'] = pkey
-                        except Exception as e:
-                            return {
-                                'success': False,
-                                'running': False,
-                                'error': f'Could not load SSH key: {e}'
-                            }
-                elif agent.ssh_password:
-                    connect_kwargs['password'] = agent.ssh_password
-                else:
-                    return {
-                        'success': False,
-                        'running': False,
-                        'error': 'No SSH credentials configured'
-                    }
-                
-                ssh_client.connect(**connect_kwargs)
-                
-                # Execute command (tuxsec user talks to rootd service, no sudo needed)
-                command = 'tuxsec-cli execute firewalld get_status'
-                stdin, stdout, stderr = ssh_client.exec_command(command)
-                exit_code = stdout.channel.recv_exit_status()
-                stdout_text = stdout.read().decode('utf-8', errors='ignore')
-                stderr_text = stderr.read().decode('utf-8', errors='ignore')
-                
-                ssh_client.close()
-                
-                if exit_code == 0:
-                    try:
-                        response = json.loads(stdout_text)
-                        
-                        # Handle direct rootd response format: {active: bool, status: string}
-                        if 'active' in response and 'status' in response:
-                            is_running = response.get('active', False)
-                            return {
-                                'success': True,
-                                'running': is_running,
-                                'default_zone': None,
-                                'active_zones': [],
-                                'error': None if is_running else 'FirewallD is not running'
-                            }
-                        # Handle wrapped response format: {success: bool, result: {...}}
-                        elif response.get('success'):
-                            status_data = response.get('result', {})
-                            return {
-                                'success': True,
-                                'running': status_data.get('running', False),
-                                'default_zone': status_data.get('default_zone'),
-                                'active_zones': status_data.get('active_zones', []),
-                                'error': None
-                            }
-                        else:
-                            return {
-                                'success': False,
-                                'running': False,
-                                'error': response.get('error', 'Failed to get status')
-                            }
-                    except json.JSONDecodeError:
-                        return {
-                            'success': False,
-                            'running': False,
-                            'error': f'Invalid JSON response: {stdout_text}'
-                        }
-                else:
-                    return {
-                        'success': False,
-                        'running': False,
-                        'error': f'Command failed (exit {exit_code}): {stderr_text}'
-                    }
-            else:
-                # For pull/push modes, we can't easily check status synchronously
-                return {
-                    'success': False,
-                    'running': None,
-                    'error': 'Status check not available for pull/push modes'
-                }
-        except Exception as e:
-            return {
-                'success': False,
-                'running': False,
-                'error': f'Failed to check firewalld status: {str(e)}'
-            }
-    
+        # Synchronous status checks are only meaningful for a direct,
+        # blocking connection (the removed SSH mode had one). Pull/push
+        # modes are asynchronous (queued command / HTTP push), so a
+        # synchronous status check isn't available for them here.
+        return {
+            'success': False,
+            'running': None,
+            'error': 'Status check not available for pull/push modes'
+        }
+
     def on_enable(self, agent):
         """
         Called when module is enabled for an agent.

@@ -28,6 +28,13 @@ class MessageType(str, Enum):
     ERROR = "error"
 
 
+# Hardening limits for incoming messages (paired with the socket-level
+# MAX_MESSAGE_BYTES cap in daemon.py, which bounds the overall request size).
+MAX_REQUEST_ID_LENGTH = 128
+MAX_PARAMETER_COUNT = 100
+_ALLOWED_TOP_LEVEL_KEYS = {'type', 'request_id', 'data'}
+
+
 @dataclass
 class Message:
     """Base message structure for socket communication."""
@@ -43,6 +50,14 @@ class Message:
     def from_json(cls, json_str: str) -> 'Message':
         """Deserialize message from JSON."""
         data = json.loads(json_str)
+        
+        if not isinstance(data, dict):
+            raise ValueError("Message must be a JSON object")
+        
+        unexpected_keys = set(data.keys()) - _ALLOWED_TOP_LEVEL_KEYS
+        if unexpected_keys:
+            raise ValueError(f"Unexpected field(s) in message: {', '.join(sorted(unexpected_keys))}")
+        
         return cls(
             type=data['type'],
             request_id=data['request_id'],
@@ -52,6 +67,10 @@ class Message:
     def validate(self) -> bool:
         """Validate message structure."""
         if not self.type or not self.request_id:
+            return False
+        if not isinstance(self.type, str) or self.type not in set(MessageType):
+            return False
+        if not isinstance(self.request_id, str) or len(self.request_id) > MAX_REQUEST_ID_LENGTH:
             return False
         if not isinstance(self.data, dict):
             return False
@@ -73,6 +92,8 @@ class CommandRequest:
             return False, "Action is required"
         if not isinstance(self.parameters, dict):
             return False, "Parameters must be a dictionary"
+        if len(self.parameters) > MAX_PARAMETER_COUNT:
+            return False, f"Too many parameters (max {MAX_PARAMETER_COUNT})"
         return True, None
     
     def to_dict(self) -> Dict[str, Any]:

@@ -43,16 +43,15 @@ The TuxSec system consists of:
    - Agent reports results back to server
 
 2. **Push Mode (server_to_agent)**
-   - Agent listens on port (default 8443)
+   - Agent listens on a mutually-authenticated TLS port (default 8443)
    - Server connects to agent when command needed
    - Server sends command directly
    - Agent responds immediately
 
-3. **SSH Mode**
-   - No persistent agent process needed
-   - Server connects via SSH when needed
-   - Executes `tuxsec-cli` commands
-   - Useful for one-off management
+> **Note:** A third mode, SSH Mode (server connects via SSH and runs
+> `tuxsec-cli` directly), was removed. It bypassed the rootd/agent
+> privilege-separation entirely and built unescaped shell command strings
+> server-side, enabling command injection. Use pull or push mode instead.
 
 ### Command Format (New in v0.1.0)
 
@@ -76,11 +75,6 @@ Commands use a module-based structure:
 
 ### Authentication
 
-**SSH Mode:**
-- Uses SSH keys or password authentication
-- Server authenticates to agent machine via SSH
-- Commands run as tuxsec user with sudo privileges
-
 **Pull Mode (agent_to_server):**
 - Agent authenticates with X-API-Key header
 - API key generated during agent registration
@@ -88,6 +82,8 @@ Commands use a module-based structure:
 
 **Push Mode (server_to_agent):**
 - Server sends X-API-Key header to agent
+- Agent validates key against stored server key
+- Used when server initiates connection to agent
 - Agent validates key against stored server key
 - Used when server initiates connection to agent
 
@@ -122,36 +118,25 @@ class Agent(models.Model):
     CONNECTION_TYPES = [
         ('agent_to_server', 'Agent connects to Server'),  # Pull mode
         ('server_to_agent', 'Server connects to Agent'),  # Push mode
-        ('ssh', 'SSH Connection'),                        # SSH mode
     ]
     
     # Connection fields
     connection_type = models.CharField(...)
     agent_port = models.IntegerField(default=8444)  # For push mode
     agent_api_key = models.CharField(...)           # Authentication
-    
-    # SSH fields
-    ssh_username = models.CharField(...)
-    ssh_private_key = models.TextField(...)
-    ssh_password = models.CharField(...)
 ```
 
 **Connection Managers** (`agents/connection_managers.py`):
 
-Three manager classes handle different connection types:
+Two manager classes handle the two connection types:
 
-1. **SSHConnectionManager**
-   - Uses paramiko for SSH connections
-   - Executes `tuxsec-cli` commands on remote host
-   - Example: `tuxsec-cli execute firewalld add_service --param zone=public --param service=http`
-
-2. **AgentToServerManager** (Pull Mode)
+1. **AgentToServerManager** (Pull Mode)
    - Queues commands in database/Redis
    - Agent polls `/api/agents/{agent_id}/commands` endpoint
    - Server stores results when agent reports back
 
-3. **ServerToAgentManager** (Push Mode)
-   - Makes HTTP POST to agent's endpoint
+2. **ServerToAgentManager** (Push Mode)
+   - Makes HTTPS POST to agent's endpoint
    - Agent must be listening on configured port
    - Immediate response
 
@@ -201,17 +186,13 @@ parameters = {'zone': 'public', 'service': 'http', 'permanent': True}
 **Translation happens in connection managers:**
 
 ```python
-# SSHConnectionManager example
-async def execute_command(self, command: str, parameters: Optional[Dict] = None):
-    # Build tuxsec-cli command
-    cli_command = f"tuxsec-cli execute firewalld {command}"
-    
-    if parameters:
-        for key, value in parameters.items():
-            cli_command += f" --param {key}={value}"
-    
-    # Execute via SSH
-    stdout, stderr, exit_code = self._execute_ssh_command(cli_command)
+# ServerToAgentManager example - sends the module-based structure directly
+# as JSON, no shell command string is ever built.
+async def execute_command(self, command: str, parameters: Optional[Dict] = None, module: str = 'firewalld'):
+    payload = {'module': module, 'action': command, 'params': parameters or {}}
+    response = requests.post(f"{self.base_url}/execute", json=payload,
+                              headers=self.headers, verify=self._tls_verify(), timeout=30)
+    return response.json()
 ```
 
 ### 2. Response Format
@@ -266,7 +247,6 @@ Agents report available modules during registration and heartbeat:
 **Heartbeat Frequency:**
 - Pull mode: Agent sends heartbeat every poll interval (default 60s)
 - Push mode: Agent sends heartbeat on startup and every 5 minutes
-- SSH mode: Server queries via `tuxsec-cli execute systeminfo get_info` on demand
 
 **Module Availability in UI:**
 Server checks `agent.available_modules` before showing firewall/SELinux options to users.
@@ -309,25 +289,9 @@ Server checks `agent.available_modules` before showing firewall/SELinux options 
 
 ## Migration Path
 
-### Phase 1: SSH Mode Support (Immediate)
-```python
-# Update SSHConnectionManager
-class SSHConnectionManager(BaseConnectionManager):
-    async def execute_command(self, command: str, parameters: Optional[Dict] = None):
-        # Detect if agent has tuxsec-cli
-        has_cli = self._check_tuxsec_cli()
-        
-        if has_cli:
-            # Use new agent CLI
-            cmd = f"sudo -u tuxsec tuxsec-cli execute firewalld {command}"
-            for k, v in (parameters or {}).items():
-                cmd += f" --param {k}={v}"
-        else:
-            # Fall back to direct firewall-cmd (legacy)
-            cmd = self._build_firewall_cmd(command, parameters)
-        
-        return self._execute_ssh_command(cmd)
-```
+> SSH mode (and the `SSHConnectionManager` it relied on) has since been
+> removed - see the note under "Agent Connection Modes" above. The
+> historical migration steps below applied only while that mode existed.
 
 ### Phase 2: Pull/Push Mode Updates
 ```python
@@ -362,25 +326,6 @@ async def agent_heartbeat(agent_id: str, heartbeat: AgentHeartbeat):
 
 ## Testing
 
-### Test SSH Mode with New Agent
-
-```python
-# In Django shell
-from agents.models import Agent
-from agents.connection_managers import SSHConnectionManager
-
-agent = Agent.objects.get(hostname='testhost')
-manager = SSHConnectionManager(agent)
-
-# Test connection
-result = await manager.test_connection()
-print(result)  # Should show tuxsec-cli available
-
-# Execute command
-result = await manager.execute_command('get_status')
-print(result)  # Should return firewalld status
-```
-
 ### Test Pull Mode
 
 ```python
@@ -408,7 +353,6 @@ await dispatcher.send_command(command)
 
 2. **API Authentication**
    - Pull/Push modes: API key in X-API-Key header
-   - SSH mode: SSH key or password auth
 
 3. **SSL/TLS**
    - All HTTP communication uses HTTPS
@@ -454,18 +398,6 @@ agent = Agent.objects.create(
     connection_type='server_to_agent',
     agent_port=8443,
     agent_api_key='secret-api-key',
-    status='approved'
-)
-```
-
-### Django Agent Model (SSH Mode)
-```python
-agent = Agent.objects.create(
-    hostname='webserver01',
-    ip_address='192.168.1.100',
-    connection_type='ssh',
-    ssh_username='tuxsec',
-    ssh_private_key='-----BEGIN RSA PRIVATE KEY-----\n...',
     status='approved'
 )
 ```

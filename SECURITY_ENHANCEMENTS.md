@@ -2,6 +2,15 @@
 
 This document outlines security enhancements identified during architecture review of the TuxSec agent v2.0 design. The agent uses a privilege-separated architecture with a root daemon (tuxsec-rootd) and unprivileged userspace agent (tuxsec-agent) communicating via Unix socket.
 
+> **Status update:** A follow-up security review (triggered by evaluating
+> this privilege-separated design) found and fixed several issues beyond
+> this document's original scope - most critically, the SSH connection
+> mode bypassed the rootd/agent split entirely and was vulnerable to
+> command injection, and two Django API endpoints had no authentication at
+> all. SSH mode was removed; push mode was finished with mutual TLS and
+> API-key verification. Items below are marked ✅ **IMPLEMENTED** where
+> this follow-up work has addressed them.
+
 ## Current Security Posture
 
 **Strengths:**
@@ -18,9 +27,9 @@ The following recommendations are categorized by priority and impact.
 
 ## Critical Priority
 
-### 1. Rate Limiting on Unix Socket
+### 1. Rate Limiting on Unix Socket ✅ **IMPLEMENTED**
 **Risk:** DoS attack through rapid connection attempts to rootd socket  
-**Current State:** No rate limiting implemented  
+**Current State:** `agent/rootd/daemon.py` now enforces `MAX_CONCURRENT_CONNECTIONS` (default 10), rejecting additional connections with a clear error while already-open connections are in flight.  
 **Recommendation:**
 - Implement per-UID rate limiting in rootd daemon
 - Limit connections per second per user (e.g., 10/second)
@@ -29,9 +38,9 @@ The following recommendations are categorized by priority and impact.
 
 **Implementation Location:** `agent/rootd/daemon.py` - `_handle_client()` method
 
-### 2. Command Audit Logging
+### 2. Command Audit Logging ✅ **IMPLEMENTED**
 **Risk:** Insufficient forensic trail for privileged operations  
-**Current State:** General application logging only  
+**Current State:** `agent/rootd/daemon.py` now writes a dedicated `/var/log/tuxsec/audit.log` entry for every `EXECUTE_COMMAND`, including the connecting UID (via SO_PEERCRED), module, action, sanitized parameters, and result status.  
 **Recommendation:**
 - Create dedicated immutable audit log for all rootd commands
 - Log: timestamp, connecting UID/GID, module, action, parameters (sanitized), result status
@@ -41,9 +50,9 @@ The following recommendations are categorized by priority and impact.
 
 **Implementation Location:** `agent/rootd/daemon.py` - `_process_message()` method
 
-### 3. Input Validation Hardening
+### 3. Input Validation Hardening ✅ **IMPLEMENTED**
 **Risk:** Malformed or malicious input causing unexpected behavior  
-**Current State:** Basic JSON parsing and Message validation  
+**Current State:** `protocol.py` now rejects unexpected top-level message fields, caps `request_id` length and parameter count, and enforces a 1MB max message size at the socket layer (`daemon.py`); `base_module.py`'s `validate_command` now enforces that capability-declared required parameters are present.  
 **Recommendation:**
 - Add JSON schema validation for all message types
 - Enforce maximum message size (e.g., 1MB)
@@ -55,9 +64,9 @@ The following recommendations are categorized by priority and impact.
 - `agent/rootd/protocol.py` - Add schema validation
 - `agent/rootd/base_module.py` - Add parameter validation framework
 
-### 4. Socket Connection Authentication
+### 4. Socket Connection Authentication ✅ **IMPLEMENTED**
 **Risk:** Insufficient verification of connecting process identity  
-**Current State:** Only Unix socket permissions (mode 0660)  
+**Current State:** `agent/rootd/daemon.py` now reads SO_PEERCRED on every connection and rejects any UID other than `tuxsec` or root, as defense-in-depth alongside the existing 0660/group-tuxsec socket permissions.  
 **Recommendation:**
 - Implement SO_PEERCRED to get connecting process UID/GID/PID
 - Verify connecting process is owned by tuxsec user
@@ -76,9 +85,9 @@ pid, uid, gid = struct.unpack('3i', creds)
 # Verify uid matches tuxsec user
 ```
 
-### 5. Module Capability Restrictions
+### 5. Module Capability Restrictions ✅ **IMPLEMENTED**
 **Risk:** Modules executing actions outside their declared capabilities  
-**Current State:** Modules declare capabilities but no enforcement  
+**Current State:** `agent/rootd/daemon.py`'s `_execute_command` now calls `module.validate_command(command)` before executing, and `base_module.py`'s `validate_command` enforces both the action allowlist and required-parameter presence.  
 **Recommendation:**
 - Implement capability-based access control in ModuleRegistry
 - Verify requested action is in module's declared capabilities before execution
@@ -91,9 +100,9 @@ pid, uid, gid = struct.unpack('3i', creds)
 
 ## High Priority
 
-### 6. Timeout Enforcement
+### 6. Timeout Enforcement ✅ **IMPLEMENTED**
 **Risk:** Hung operations preventing daemon from serving other requests  
-**Current State:** No timeout on command execution  
+**Current State:** `agent/rootd/daemon.py` now runs each module command via a bounded `ThreadPoolExecutor` with a `COMMAND_TIMEOUT_SECONDS` (default 60s) limit, returning a timeout error (and an audit log entry) instead of hanging.  
 **Recommendation:**
 - Implement per-command timeout (configurable, default 60s)
 - Use threading.Timer or asyncio.timeout
@@ -103,9 +112,9 @@ pid, uid, gid = struct.unpack('3i', creds)
 
 **Implementation Location:** `agent/rootd/daemon.py` - `_process_message()` for EXECUTE_COMMAND
 
-### 7. TLS Certificate Validation Enhancement
+### 7. TLS Certificate Validation Enhancement ⚠️ **PARTIALLY IMPLEMENTED**
 **Risk:** MitM attacks in pull/push modes  
-**Current State:** HTTPS used but basic validation  
+**Current State:** Push mode now requires mutual TLS: `agent/userspace/agent.py` builds a server-side TLS context via `shared.crypto.setup_server_ssl_context` requiring a client certificate signed by the configured CA, and `web_ui/agents/connection_managers.py`'s `ServerToAgentManager` no longer uses `verify=False` (verifies against the CA, falling back to the system trust store - never to no verification - if the CA file isn't present). Pull mode's outbound `httpx` client in `agent/userspace/agent.py` was not changed in this pass and still relies on default TLS validation without certificate pinning. Certificate revocation checking (OCSP/CRL) and expiry monitoring remain unimplemented.  
 **Recommendation:**
 - Implement certificate pinning for server certificate
 - Require mutual TLS (client certificate) in push mode
@@ -155,9 +164,9 @@ pid, uid, gid = struct.unpack('3i', creds)
 
 ## Medium Priority
 
-### 11. Connection Limiting
+### 11. Connection Limiting ✅ **IMPLEMENTED**
 **Risk:** Resource exhaustion from too many concurrent connections  
-**Current State:** No connection limit  
+**Current State:** `agent/rootd/daemon.py`'s accept loop now rejects new connections beyond `MAX_CONCURRENT_CONNECTIONS` (default 10) with a clear error response.  
 **Recommendation:**
 - Limit concurrent connections to rootd (e.g., 10)
 - Queue additional connections or reject with error
@@ -166,9 +175,9 @@ pid, uid, gid = struct.unpack('3i', creds)
 
 **Implementation Location:** `agent/rootd/daemon.py` - socket accept loop
 
-### 12. Command Result Size Limits
+### 12. Command Result Size Limits ✅ **IMPLEMENTED**
 **Risk:** Memory exhaustion from large module responses  
-**Current State:** No size limits on responses  
+**Current State:** `agent/rootd/daemon.py` now enforces `MAX_RESPONSE_BYTES` (default 10MB), replacing an oversized response with an error instead of sending it. Streaming/chunked responses for legitimately large results remain unimplemented.  
 **Recommendation:**
 - Enforce maximum response size (e.g., 10MB)
 - Stream large results instead of buffering in memory
@@ -177,9 +186,9 @@ pid, uid, gid = struct.unpack('3i', creds)
 
 **Implementation Location:** `agent/rootd/daemon.py` - response handling
 
-### 13. Process Isolation with Systemd
+### 13. Process Isolation with Systemd ✅ **IMPLEMENTED**
 **Risk:** Insufficient process sandboxing  
-**Current State:** Basic systemd services  
+**Current State:** `agent/systemd/tuxsec-rootd.service` and `tuxsec-agent.service` now include `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `RestrictSUIDSGID`, `RestrictRealtime`, `RestrictNamespaces`, `LockPersonality`, `MemoryDenyWriteExecute`, and `SystemCallFilter=@system-service`. `tuxsec-rootd` now also sets `NoNewPrivileges=yes` (verified safe: it only plainly execs `firewall-cmd`/`systemctl`, no sudo/setuid). `tuxsec-agent` sets `CapabilityBoundingSet=` (empty, unprivileged client process). `tuxsec-rootd`'s `CapabilityBoundingSet` was deliberately left at its default (full) rather than guessed at, since narrowing it incorrectly could silently break firewalld/nft/iptables integration in a way this environment couldn't verify - see the comment in that unit file.  
 **Recommendation:**
 - Add systemd hardening directives:
   - `PrivateTmp=yes`
@@ -195,9 +204,9 @@ pid, uid, gid = struct.unpack('3i', creds)
 
 **Implementation Location:** `agent/systemd/*.service` files
 
-### 14. Replay Attack Protection
+### 14. Replay Attack Protection ✅ **IMPLEMENTED**
 **Risk:** Replay of captured messages  
-**Current State:** UUID request_id but no uniqueness validation  
+**Current State:** `agent/rootd/daemon.py` now tracks recently-seen `request_id`s (pruned after `REPLAY_WINDOW_SECONDS`, default 5 minutes) and rejects duplicates. Nonce-based challenge-response for especially sensitive operations remains unimplemented.  
 **Recommendation:**
 - Track recently seen request_ids in memory (last N minutes)
 - Reject duplicate request_ids
@@ -208,12 +217,13 @@ pid, uid, gid = struct.unpack('3i', creds)
 
 ### 15. Module Restrictions by Connection Mode
 **Risk:** Unnecessary capabilities exposed in different connection modes  
-**Current State:** All modules available in all modes  
+**Current State:** All modules available in both remaining modes (pull and push - SSH mode, previously mentioned here, has been removed entirely for security reasons rather than restricted to read-only).  
 **Recommendation:**
 - Configuration to restrict modules by connection mode
-- Example: SSH mode allows only read-only operations
 - Pull mode allows all operations
-- Push mode requires extra authentication for write operations
+- Push mode requires extra authentication for write operations (push mode
+  now requires mutual TLS + API key for *all* operations as a baseline -
+  see item 7 - but no further per-operation distinction is implemented)
 - Document security model for each mode
 
 **Implementation Location:** `agent/userspace/agent.py` - mode-specific execution

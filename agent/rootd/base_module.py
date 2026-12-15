@@ -95,9 +95,25 @@ class BaseModule(ABC):
             (is_valid, error_message)
         """
         # Check if action is in capabilities
-        capabilities = {cap.name for cap in self.get_capabilities()}
-        if command.action not in capabilities:
+        capabilities = {cap.name: cap for cap in self.get_capabilities()}
+        capability = capabilities.get(command.action)
+        if capability is None:
             return False, f"Unknown action '{command.action}' for module '{self.name}'"
+        
+        # Enforce that parameters the capability declares as required are
+        # actually present. This applies uniformly to every module/action
+        # instead of relying on each module to remember to check its own
+        # required parameters.
+        missing = [
+            param.get('name') for param in capability.parameters
+            if str(param.get('required', '')).lower() == 'true'
+            and param.get('name') not in command.parameters
+        ]
+        if missing:
+            return False, (
+                f"Missing required parameter(s) for '{self.name}.{command.action}': "
+                f"{', '.join(missing)}"
+            )
         
         return True, None
     

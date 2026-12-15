@@ -12,8 +12,29 @@ Group=root
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-NoNewPrivileges=false
+# Safe to enable: this daemon only ever plainly execs firewall-cmd/systemctl
+# as root (agent/rootd/base_module.py _run_command uses a non-shell
+# subprocess.run with no sudo/setuid involved) - it never needs to *gain*
+# privileges beyond what it already has as root.
+NoNewPrivileges=yes
 ReadWritePaths=/var/run/tuxsec /var/log/tuxsec
+
+# Additional sandboxing. CapabilityBoundingSet is deliberately left at its
+# default (full) here: this unit's child processes (firewall-cmd and
+# whatever nft/iptables backend it invokes) are not verifiable against a
+# minimal capability allowlist in this environment, and an incorrectly
+# narrowed set would silently break firewall management in a hard-to-debug
+# way. The directives below are safe, well-understood restrictions that
+# don't affect firewalld's own operation.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
 
 # Ensure directories exist
 ExecStartPre=/bin/mkdir -p /var/run/tuxsec
