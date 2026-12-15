@@ -152,6 +152,27 @@ lives in the constants near the top of [`testenv.py`](./testenv.py) — edit
 it before the first `./testenv.py up` if you want different resource sizes,
 a different `qemu:///session` libvirt URI, etc.
 
+By default all downloaded/generated state (the base image, VM disks, seed
+ISOs, and the dedicated SSH keypair) lives under `testenv/.state`, inside
+your home directory / repo checkout. If you find that directory's contents
+keep disappearing between runs (re-downloading the base image every time,
+"VM already defined, skipping creation" followed by a missing-disk/seed
+error, or SSH suddenly failing because the keypair is gone) even though
+you never ran `down --purge` or deleted anything yourself, something
+*outside* this script is clearing it - commonly real-time AV/EDR scanning
+or quarantining hidden dot-directories containing large binaries and
+unencrypted private keys, or a roaming-profile/quota cleanup policy on
+managed/AD-joined workstations. Point `testenv/.state` somewhere that
+process doesn't touch with:
+
+```bash
+export TUXSEC_STATE_DIR=/var/tmp/tuxsec-testenv-state   # or any local, non-synced path
+./testenv.py up
+```
+
+(worth checking with your IT/security team too, since the underlying cause
+is outside this script's control).
+
 ## Notes / limitations
 
 - This setup favors **fast iteration over production hardening**: all

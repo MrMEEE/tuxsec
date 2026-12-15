@@ -42,7 +42,13 @@ from string import Template
 TESTENV_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTENV_DIR.parent
 
-STATE_DIR = TESTENV_DIR / ".state"
+# Override with TUXSEC_STATE_DIR if something outside this script keeps
+# clearing files under the repo's hidden testenv/.state directory (seen in
+# practice on some managed/AD-joined workstations: AV/EDR or a roaming
+# profile sync quarantining or pruning hidden dot-directories, SSH private
+# keys, or large binary files like the qcow2/ISO images). Pointing this at a
+# path outside your home directory / profile sync scope works around that.
+STATE_DIR = Path(os.environ.get("TUXSEC_STATE_DIR", str(TESTENV_DIR / ".state"))).resolve()
 IMAGES_DIR = STATE_DIR / "images"
 DISKS_DIR = STATE_DIR / "disks"
 SEEDS_DIR = STATE_DIR / "seeds"
@@ -436,6 +442,21 @@ def download_base_image() -> None:
         warn(f"Cached base image is only {size // 1_000_000} MB - that's too small to be a real "
              "GenericCloud image (a previous download likely got truncated or blocked). Re-downloading.")
         BASE_IMAGE.unlink()
+    else:
+        # Spell out *why* we're downloading when the file isn't there at all,
+        # since this exact path has recurred before due to something outside
+        # this script clearing files under testenv/.state between runs.
+        # Listing the parent directory's actual contents pins down whether
+        # the file is genuinely gone vs. present under an unexpected name.
+        if IMAGES_DIR.exists():
+            siblings = sorted(p.name for p in IMAGES_DIR.iterdir())
+            warn(f"No base image found at {BASE_IMAGE}. Contents of {IMAGES_DIR}: "
+                 f"{siblings if siblings else '(empty)'}")
+        else:
+            warn(f"No base image found at {BASE_IMAGE} ({IMAGES_DIR} doesn't exist either). "
+                 f"If this keeps happening across separate 'up' runs, something outside this "
+                 f"script is clearing testenv/.state - consider setting TUXSEC_STATE_DIR to a "
+                 f"location outside your home directory / profile sync scope.")
 
     log("Downloading CentOS Stream 10 GenericCloud image (this only happens once)...")
     tmp = BASE_IMAGE.with_suffix(".part")
@@ -513,7 +534,16 @@ def grant_qemu_access() -> None:
     d = STATE_DIR
     while True:
         ancestors.append(d)
-        if d == REPO_ROOT.parent or d.parent == d:
+        # Stop once we reach a directory already traversable by anyone (e.g.
+        # most of /var/tmp, /tmp), the repo's own parent, or the filesystem
+        # root - whichever comes first. This keeps the walk short and avoids
+        # pointlessly granting ACLs all the way up to "/" when STATE_DIR has
+        # been relocated (via TUXSEC_STATE_DIR) outside the repo.
+        try:
+            world_traversable = bool(d.stat().st_mode & 0o001)
+        except OSError:
+            world_traversable = False
+        if world_traversable or d == REPO_ROOT.parent or d.parent == d:
             break
         d = d.parent
     for d in reversed(ancestors):
@@ -581,19 +611,18 @@ def pick_os_variant() -> str | None:
     return variant
 
 
-def create_vm(name: str) -> None:
+def build_seed_iso(name: str) -> Path:
+    """(Re)build the cloud-init NoCloud seed ISO for `name` from the current
+    templates/config and our SSH public key, and return its path.
+
+    Everything that goes into this ISO is fully deterministic (derived from
+    VMS/SSH_KEY, not from any state unique to a previous build), so it's safe
+    to regenerate at any time - including to recover a seed ISO that went
+    missing after a VM's first boot. cloud-init records the instance-id it
+    already processed, so re-presenting the same seed on a later boot is a
+    no-op rather than re-running first-boot setup.
+    """
     vm = VMS[name]
-    if vm_exists(name):
-        ok(f"VM '{name}' already defined, skipping creation")
-        return
-
-    forget_known_host(vm["ip"])
-
-    log(f"Creating disk for {name} (backed by base image, {vm['disk']})")
-    disk = DISKS_DIR / f"{name}.qcow2"
-    reclaim_base_image_access()
-    run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(BASE_IMAGE), str(disk), vm["disk"]])
-
     log(f"Building cloud-init seed for {name} ({vm['ip']})")
     if vm["role"] == "server":
         packages = "\n".join(f"  - {p}" for p in [
@@ -623,6 +652,57 @@ def create_vm(name: str) -> None:
 
     seed_iso = SEEDS_DIR / f"{name}-seed.iso"
     make_seed_iso(seed_iso, workdir / "user-data", workdir / "meta-data", workdir / "network-config")
+    return seed_iso
+
+
+def ensure_vm_storage(name: str) -> None:
+    """Verify the disk/seed ISO files an already-defined domain points at
+    still exist, recovering what's safely recoverable.
+
+    Something outside this script has been known to clear files under
+    testenv/.state between runs (see history of "Permission denied"/missing
+    file issues) while leaving the libvirt domain definition itself intact -
+    `vm_exists()` then reports the VM as already defined and create_vm()
+    skips rebuilding its storage, so `virsh start` later fails trying to
+    attach a backing file that's gone.
+
+    - A missing seed ISO is always safe to regenerate (see build_seed_iso).
+    - A missing disk is NOT recoverable in place: it holds the VM's actual
+      installed/configured root filesystem, which can't be reconstructed
+      from the base image. In that case we fail with clear guidance instead
+      of a raw virsh error, since the only way forward is a full rebuild.
+    """
+    disk = DISKS_DIR / f"{name}.qcow2"
+    seed_iso = SEEDS_DIR / f"{name}-seed.iso"
+
+    if not disk.exists():
+        die(f"VM '{name}' is defined in libvirt, but its disk ({disk}) is missing - "
+            "something cleared testenv/.state without going through this script. "
+            "This can't be recovered in place (the disk holds the VM's actual "
+            "filesystem). Run './testenv.py down --purge' followed by './testenv.py up' "
+            "to rebuild cleanly.")
+
+    if not seed_iso.exists():
+        warn(f"VM '{name}' is defined, but its cloud-init seed ISO ({seed_iso}) is missing. "
+             "Regenerating it (safe - cloud-init won't re-run first-boot setup).")
+        build_seed_iso(name)
+
+
+def create_vm(name: str) -> None:
+    vm = VMS[name]
+    if vm_exists(name):
+        ok(f"VM '{name}' already defined, skipping creation")
+        ensure_vm_storage(name)
+        return
+
+    forget_known_host(vm["ip"])
+
+    log(f"Creating disk for {name} (backed by base image, {vm['disk']})")
+    disk = DISKS_DIR / f"{name}.qcow2"
+    reclaim_base_image_access()
+    run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(BASE_IMAGE), str(disk), vm["disk"]])
+
+    seed_iso = build_seed_iso(name)
 
     log(f"Installing VM '{name}' (role={vm['role']}, ram={vm['ram']}MB, vcpus={vm['vcpus']})")
     os_variant = pick_os_variant()
